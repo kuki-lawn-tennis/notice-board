@@ -364,7 +364,7 @@
           <button type="button" class="rich-color-button" data-rich-command="foreColor" data-rich-color="#000000" title="文字色 黒" aria-label="文字色 黒"><span class="rich-color-swatch" style="background:#000000"></span></button>
           <button type="button" class="rich-color-button" data-rich-command="foreColor" data-rich-color="#d32f2f" title="文字色 赤" aria-label="文字色 赤"><span class="rich-color-swatch" style="background:#d32f2f"></span></button>
           <button type="button" class="rich-color-button" data-rich-command="foreColor" data-rich-color="#ef6c00" title="文字色 橙" aria-label="文字色 橙"><span class="rich-color-swatch" style="background:#ef6c00"></span></button>
-          <button type="button" class="rich-color-button" data-rich-command="foreColor" data-rich-color="#f9a825" title="文字色 黄" aria-label="文字色 黄"><span class="rich-color-swatch" style="background:#f9a825"></span></button>
+          <button type="button" class="rich-color-button" data-rich-command="foreColor" data-rich-color="#ffff00" title="文字色 黄" aria-label="文字色 黄"><span class="rich-color-swatch" style="background:#ffff00"></span></button>
           <button type="button" class="rich-color-button" data-rich-command="foreColor" data-rich-color="#2e7d32" title="文字色 緑" aria-label="文字色 緑"><span class="rich-color-swatch" style="background:#2e7d32"></span></button>
           <button type="button" class="rich-color-button" data-rich-command="foreColor" data-rich-color="#1565c0" title="文字色 青" aria-label="文字色 青"><span class="rich-color-swatch" style="background:#1565c0"></span></button>
           <button type="button" class="rich-color-button" data-rich-command="foreColor" data-rich-color="#6a1b9a" title="文字色 紫" aria-label="文字色 紫"><span class="rich-color-swatch" style="background:#6a1b9a"></span></button>
@@ -376,7 +376,7 @@
           <button type="button" class="rich-color-button" data-rich-command="hiliteColor" data-rich-color="#000000" title="背景色 黒" aria-label="背景色 黒"><span class="rich-color-swatch" style="background:#000000"></span></button>
           <button type="button" class="rich-color-button" data-rich-command="hiliteColor" data-rich-color="#d32f2f" title="背景色 赤" aria-label="背景色 赤"><span class="rich-color-swatch" style="background:#d32f2f"></span></button>
           <button type="button" class="rich-color-button" data-rich-command="hiliteColor" data-rich-color="#ef6c00" title="背景色 橙" aria-label="背景色 橙"><span class="rich-color-swatch" style="background:#ef6c00"></span></button>
-          <button type="button" class="rich-color-button" data-rich-command="hiliteColor" data-rich-color="#f9a825" title="背景色 黄" aria-label="背景色 黄"><span class="rich-color-swatch" style="background:#f9a825"></span></button>
+          <button type="button" class="rich-color-button" data-rich-command="hiliteColor" data-rich-color="#ffff00" title="背景色 黄" aria-label="背景色 黄"><span class="rich-color-swatch" style="background:#ffff00"></span></button>
           <button type="button" class="rich-color-button" data-rich-command="hiliteColor" data-rich-color="#2e7d32" title="背景色 緑" aria-label="背景色 緑"><span class="rich-color-swatch" style="background:#2e7d32"></span></button>
           <button type="button" class="rich-color-button" data-rich-command="hiliteColor" data-rich-color="#1565c0" title="背景色 青" aria-label="背景色 青"><span class="rich-color-swatch" style="background:#1565c0"></span></button>
           <button type="button" class="rich-color-button" data-rich-command="hiliteColor" data-rich-color="#6a1b9a" title="背景色 紫" aria-label="背景色 紫"><span class="rich-color-swatch" style="background:#6a1b9a"></span></button>
@@ -560,9 +560,11 @@
   const GAS_API_TIMEOUT_MS = 300000;
   const GAS_API_NONCE = Date.now() + '-' + Math.random().toString(36).slice(2);
   const RICH_TEXT_COLORS = [
-    '#000000', '#d32f2f', '#ef6c00', '#f9a825',
+    '#000000', '#d32f2f', '#ef6c00', '#ffff00',
     '#2e7d32', '#1565c0', '#6a1b9a', '#ffffff'
   ];
+  // 以前の黄色。保存済みの投稿の色が消えないよう、新しい黄色として扱う
+  const RICH_TEXT_LEGACY_COLORS = { '#f9a825': '#ffff00' };
   const ITEM_ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
   const ITEM_ATTACHMENT_MAX_FILES = 5;
   const gasApiFrame = document.createElement('iframe');
@@ -2129,14 +2131,15 @@
   }
 
   function normalizeRichColor_(value) {
-    const color = String(value || '').trim().toLowerCase();
-    if (RICH_TEXT_COLORS.indexOf(color) !== -1) return color;
+    let color = String(value || '').trim().toLowerCase();
     const rgb = color.match(/^rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)$/);
-    if (!rgb) return '';
-    const hex = '#' + rgb.slice(1).map(function(part) {
-      return Number(part).toString(16).padStart(2, '0');
-    }).join('');
-    return RICH_TEXT_COLORS.indexOf(hex) !== -1 ? hex : '';
+    if (rgb) {
+      color = '#' + rgb.slice(1).map(function(part) {
+        return Number(part).toString(16).padStart(2, '0');
+      }).join('');
+    }
+    color = RICH_TEXT_LEGACY_COLORS[color] || color;
+    return RICH_TEXT_COLORS.indexOf(color) !== -1 ? color : '';
   }
 
   function sanitizeRichTextHtml_(value) {
