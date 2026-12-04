@@ -1,0 +1,231 @@
+name: Deploy
+
+# main へ push したとき、変更されたファイルに応じて公開する。
+#   index.html / style.css / manifest.json / images/** → GitHub Pages
+#   gas/**                                              → Google Apps Script
+# 手動実行（workflow_dispatch）では両方を実行する。
+# 両方あるときは GAS を先に反映し、成功してから GitHub Pages を公開する。
+#
+# GAS の反映に必要な Secrets（Settings → Secrets and variables → Actions → Secrets）
+#   CLASPRC_JSON      : PC で `clasp login` したときにできる ~/.clasprc.json の中身
+#   GAS_SCRIPT_ID     : Apps Script のスクリプトID
+#   GAS_DEPLOYMENT_ID : 更新するウェブアプリのデプロイID
+# GitHub Pages の反映に必要な Variable
+#   GAS_WEB_APP_URL   : ウェブアプリの /exec URL
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - index.html
+      - style.css
+      - manifest.json
+      - images/**
+      - gas/**
+      - .github/workflows/deploy.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    # 手動実行でも main ブランチ以外では何もしない
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      pages: ${{ steps.filter.outputs.pages }}
+      gas: ${{ steps.filter.outputs.gas }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed files
+        id: filter
+        env:
+          BEFORE: ${{ github.event.before }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          # 手動実行、または比較元が分からないときは両方実行する
+          if [ "$EVENT" != "push" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            echo "pages=true" >> "$GITHUB_OUTPUT"
+            echo "gas=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(git diff --name-only "$BEFORE" "$GITHUB_SHA")
+          echo "$files"
+          pages=false
+          gas=false
+          if echo "$files" | grep -Eq '^(index\.html|style\.css|manifest\.json|images/|\.github/workflows/deploy\.yml$)'; then pages=true; fi
+          if echo "$files" | grep -Eq '^(gas/|\.github/workflows/deploy\.yml$)'; then gas=true; fi
+          echo "pages=$pages" >> "$GITHUB_OUTPUT"
+          echo "gas=$gas" >> "$GITHUB_OUTPUT"
+
+  gas:
+    needs: changes
+    if: needs.changes.outputs.gas == 'true'
+    concurrency:
+      group: deploy-gas
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+
+      - name: Install clasp
+        run: npm install -g @google/clasp
+
+      - name: Check secrets and source files
+        env:
+          CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+          GAS_SCRIPT_ID: ${{ secrets.GAS_SCRIPT_ID }}
+          GAS_DEPLOYMENT_ID: ${{ secrets.GAS_DEPLOYMENT_ID }}
+        run: |
+          for name in CLASPRC_JSON GAS_SCRIPT_ID GAS_DEPLOYMENT_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Secret ${name} が設定されていません。"
+              exit 1
+            fi
+          done
+          test -f gas/Code.js
+          test -f gas/ApiBridge.html
+
+      - name: Authenticate clasp
+        env:
+          CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+        run: |
+          printf '%s' "$CLASPRC_JSON" > ~/.clasprc.json
+          chmod 600 ~/.clasprc.json
+
+      # appsscript.json（ウェブアプリの公開設定など）はリポジトリに置かず、
+      # GAS 側の現在の内容を取得して引き継ぐ。
+      - name: Pull current manifest from GAS
+        env:
+          GAS_SCRIPT_ID: ${{ secrets.GAS_SCRIPT_ID }}
+        run: |
+          mkdir _gas
+          cd _gas
+          printf '{"scriptId":"%s","rootDir":"."}' "$GAS_SCRIPT_ID" > .clasp.json
+          clasp pull
+          test -f appsscript.json
+          cp ../gas/Code.js Code.js
+          cp ../gas/ApiBridge.html ApiBridge.html
+
+      - name: Push and deploy
+        env:
+          GAS_DEPLOYMENT_ID: ${{ secrets.GAS_DEPLOYMENT_ID }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          cd _gas
+          clasp push --force
+          clasp deploy -i "$GAS_DEPLOYMENT_ID" -d "GitHub Actions ${COMMIT_SHA:0:7}"
+
+      - name: Remove credentials
+        if: always()
+        run: rm -f ~/.clasprc.json
+
+  pages:
+    # GAS の反映が成功（または対象なし）してから実行する。GAS が失敗したときは公開しない
+    needs: [changes, gas]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.pages == 'true' && (needs.gas.result == 'success' || needs.gas.result == 'skipped') }}
+    concurrency:
+      group: github-pages
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v6
+
+      - name: Inject GAS web app URL
+        env:
+          GAS_WEB_APP_URL: ${{ vars.GAS_WEB_APP_URL }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+
+          url = os.environ.get("GAS_WEB_APP_URL", "")
+          if not re.fullmatch(r"https://script\.google\.com/macros/s/[^/]+/exec", url):
+              raise SystemExit("Set the Actions variable GAS_WEB_APP_URL to a valid GAS /exec URL.")
+
+          index = pathlib.Path("index.html")
+          html = index.read_text(encoding="utf-8")
+          placeholder = "'__GAS_WEB_APP_URL__'"
+          if html.count(placeholder) != 1:
+              raise SystemExit("Expected exactly one GAS_WEB_APP_URL placeholder in index.html.")
+
+          index.write_text(html.replace(placeholder, json.dumps(url)), encoding="utf-8")
+          PY
+
+      - name: Add cache-busting version to style.css link
+        env:
+          ASSET_VERSION: ${{ github.sha }}
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+
+          index = pathlib.Path("index.html")
+          html = index.read_text(encoding="utf-8")
+          link = 'href="style.css"'
+          if html.count(link) != 1:
+              raise SystemExit("Expected exactly one style.css link in index.html.")
+
+          version = os.environ["ASSET_VERSION"][:12]
+          index.write_text(html.replace(link, f'href="style.css?v={version}"'), encoding="utf-8")
+          PY
+
+      - name: Add cache-busting version to top image
+        env:
+          ASSET_VERSION: ${{ github.sha }}
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+
+          index = pathlib.Path("index.html")
+          html = index.read_text(encoding="utf-8")
+          src = 'src="images/TopPageImage.jpeg"'
+          if html.count(src) != 1:
+              raise SystemExit("Expected exactly one images/TopPageImage.jpeg reference in index.html.")
+
+          version = os.environ["ASSET_VERSION"][:12]
+          index.write_text(html.replace(src, f'src="images/TopPageImage.jpeg?v={version}"'), encoding="utf-8")
+          PY
+
+      - name: Prepare Pages artifact
+        run: |
+          mkdir _site
+          cp index.html _site/index.html
+          cp style.css _site/style.css
+          cp manifest.json _site/manifest.json
+          cp -r images _site/images
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
