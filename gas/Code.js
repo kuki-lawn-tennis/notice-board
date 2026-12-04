@@ -15,8 +15,8 @@ const SHEET_NAMES = {
 };
 
 const CONTENT_SHEET_HEADERS = {
-  [SHEET_NAMES.NOTICE]: ['ID', '日付', 'タイトル', '内容', '重要度', '公開', '添付ファイル'],
-  [SHEET_NAMES.EVENT]: ['ID', '日付', 'イベント名', '内容', '重要度', '公開', '添付ファイル'],
+  [SHEET_NAMES.NOTICE]: ['ID', 'タイトル', '内容', '重要度', '公開', '添付ファイル'],
+  [SHEET_NAMES.EVENT]: ['ID', 'タイトル', '内容', '重要度', '公開', '添付ファイル'],
   [SHEET_NAMES.SCHEDULE]: ['ID', 'タイトル', '内容', '重要度', '公開', '添付ファイル']
 };
 
@@ -293,6 +293,7 @@ function saveSettings(token, settings, userAgent) {
   });
 
   updateSettingsTimestamp_();
+  invalidatePublicDataCache_();
   const savedSettings = getSettings_();
   recordAdminActionAccessLog_('サイト設定保存完了', userAgent);
   return savedSettings;
@@ -360,8 +361,49 @@ function isBannerExpired_(endDate) {
 
 /*************************************************
  * 公開データ取得
+ *
+ * 結果を短時間だけ保持（キャッシュ）し、閲覧のたびにシートを読み込まないようにする。
+ * 保存・削除・表示順変更・設定保存のときは保持を破棄して、すぐ反映する。
+ * スプレッドシートを直接編集した場合は、最長 PUBLIC_DATA_CACHE_SECONDS 秒で反映される。
  *************************************************/
+const PUBLIC_DATA_CACHE_KEY = 'PUBLIC_DATA_V2';
+const PUBLIC_DATA_CACHE_SECONDS = 60;
+// CacheServiceは1件100KBまで。余裕を見て、超える場合は保持しない
+const PUBLIC_DATA_CACHE_MAX_CHARS = 90000;
+
 function getPublicData() {
+  // 保持の読み書きに失敗しても、シートから読み込んで返す（保持は高速化のためだけに使う）
+  try {
+    const cached = CacheService.getScriptCache().get(PUBLIC_DATA_CACHE_KEY);
+    if (cached) return JSON.parse(cached);
+  } catch (error) {
+    console.error('公開データの保持内容を読み取れません:', error);
+  }
+
+  const data = buildPublicData_();
+
+  try {
+    const json = JSON.stringify(data);
+    if (json.length <= PUBLIC_DATA_CACHE_MAX_CHARS) {
+      CacheService.getScriptCache().put(PUBLIC_DATA_CACHE_KEY, json, PUBLIC_DATA_CACHE_SECONDS);
+    }
+  } catch (error) {
+    console.error('公開データを保持できません:', error);
+  }
+
+  return data;
+}
+
+// データを変更したときに呼び出す。破棄に失敗しても、保存・削除自体は失敗扱いにしない
+function invalidatePublicDataCache_() {
+  try {
+    CacheService.getScriptCache().remove(PUBLIC_DATA_CACHE_KEY);
+  } catch (error) {
+    console.error('公開データの保持を破棄できません:', error);
+  }
+}
+
+function buildPublicData_() {
   const allSettings = getSettings_();
   const banner = getBanner_(allSettings);
   return {
@@ -480,16 +522,13 @@ function getSheetData_(sheetName, includePrivate) {
       }
     }
 
-    // 日付を文字列に変換
-    if (obj['日付'] instanceof Date) {
-      obj['日付'] = formatDate_(obj['日付']);
-    }
-
-    // 登録日時・更新日時は文字列で返す（画面には表示しない）
-    ['登録日時', '更新日時'].forEach(function(key) {
-      if (obj[key] instanceof Date) {
-        obj[key] = Utilities.formatDate(obj[key], tz, 'yyyy/MM/dd HH:mm:ss');
-      }
+    // Date型の値は、そのままブラウザへ返せないため文字列にする。
+    // 登録日時・更新日時は日時、それ以外（シートに残っている古い「日付」列など）は日付にする。
+    Object.keys(obj).forEach(function(key) {
+      if (!(obj[key] instanceof Date)) return;
+      obj[key] = (key === '登録日時' || key === '更新日時')
+        ? Utilities.formatDate(obj[key], tz, 'yyyy/MM/dd HH:mm:ss')
+        : toDateKey_(obj[key]);
     });
 
     result.push(obj);
@@ -590,6 +629,7 @@ function saveItemWithAttachments_(cfg, data, uploads, userAgent) {
 
     itemData['添付ファイル'] = JSON.stringify(attachments);
     result = saveData_(cfg.sheet, itemData);
+    invalidatePublicDataCache_();
   } catch (error) {
     trashedFiles.forEach(function(file) {
       try {
@@ -620,6 +660,7 @@ function deleteItem(token, type, id, userAgent) {
 
   const cfg = getTypeConfig_(type);
   const result = deleteData_(cfg.sheet, id);
+  invalidatePublicDataCache_();
   recordAdminActionAccessLog_(cfg.label + '削除完了', userAgent);
   return result;
 }
@@ -669,6 +710,7 @@ function saveDisplayOrder(token, type, orderedIds, userAgent) {
     orderRange.setValues(orderValues);
   }
 
+  invalidatePublicDataCache_();
   recordAdminActionAccessLog_(cfg.label + '表示順変更完了', userAgent);
   return true;
 }
@@ -1047,7 +1089,13 @@ function saveData_(sheetName, data) {
     }
   }
 
-  const rowData = headers.map(function(header) {
+  // シートにある、この掲示板が管理していない列（古い「日付」列や、手で追加した列）は、
+  // 編集しても値を消さないように、いまのセルの値をそのまま残す
+  const existingValues = row > 0
+    ? sheet.getRange(row, 1, 1, headers.length).getValues()[0]
+    : null;
+
+  const rowData = headers.map(function(header, index) {
     if (header === 'ID') return id;
     if (header === '公開') {
       return data[header] === true || String(data[header]).toUpperCase() === 'TRUE';
@@ -1059,6 +1107,9 @@ function saveData_(sheetName, data) {
     if (header === '内容') return sanitizeCell_(sanitizeRichTextHtml_(data[header]));
     if (header === '添付ファイル') {
       return typeof data[header] === 'string' ? data[header] : JSON.stringify(data[header] || []);
+    }
+    if (!Object.prototype.hasOwnProperty.call(data, header)) {
+      return existingValues ? existingValues[index] : '';
     }
     return sanitizeCell_(data[header]);
   });
