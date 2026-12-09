@@ -5,6 +5,9 @@
 
 const DEFAULT_BANNER_MESSAGE = '新しいお知らせがありません。';
 
+// 管理者ログインの有効時間（最後の操作から）
+const ADMIN_SESSION_SECONDS = 1800;
+
 const SHEET_NAMES = {
   SETTINGS: '設定',
   NOTICE: 'お知らせ',
@@ -142,7 +145,7 @@ function createSheetIfNotExists_(ss, sheetName, headers) {
 /*************************************************
  * 管理者ログイン
  * パスワードそのものはブラウザーに保存せず、
- * 30分で失効するランダムなセッショントークンを返す。
+ * 最後の操作から30分で失効するランダムなセッショントークンを返す。
  *************************************************/
 function checkAdminPassword(password, userAgent) {
   const expectedPassword = PropertiesService.getScriptProperties().getProperty('ADMIN_PASSWORD');
@@ -161,7 +164,7 @@ function checkAdminPassword(password, userAgent) {
   }
 
   const token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
-  CacheService.getScriptCache().put('ADMIN_SESSION_' + token, '1', 1800);
+  CacheService.getScriptCache().put('ADMIN_SESSION_' + token, '1', ADMIN_SESSION_SECONDS);
   recordAdminActionAccessLog_('ログイン成功', userAgent);
   return token;
 }
@@ -170,9 +173,29 @@ function checkAdminPassword(password, userAgent) {
  * 管理者セッション確認
  *************************************************/
 function requireAdmin_(token) {
-  if (typeof token !== 'string' || !token ||
-      CacheService.getScriptCache().get('ADMIN_SESSION_' + token) !== '1') {
+  const cache = CacheService.getScriptCache();
+  const key = 'ADMIN_SESSION_' + token;
+  if (typeof token !== 'string' || !token || cache.get(key) !== '1') {
     throw new Error('管理者セッションが無効、または期限切れです。もう一度ログインしてください。');
+  }
+  // 操作するたびに有効期限を延ばす（最後の操作から30分）
+  cache.put(key, '1', ADMIN_SESSION_SECONDS);
+}
+
+/*************************************************
+ * 排他制御：保存・削除・並べ替えなどが同時に実行されないようにする
+ *************************************************/
+function withScriptLock_(callback) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(30000);
+  } catch (error) {
+    throw new Error('他の操作が混み合っています。しばらくしてから、もう一度操作してください。');
+  }
+  try {
+    return callback();
+  } finally {
+    lock.releaseLock();
   }
 }
 
@@ -248,8 +271,13 @@ function normalizeDriveFileId_(value) {
  * 設定保存
  *************************************************/
 function saveSettings(token, settings, userAgent) {
-
   requireAdmin_(token);
+  return withScriptLock_(function() {
+    return saveSettings_(settings, userAgent);
+  });
+}
+
+function saveSettings_(settings, userAgent) {
 
   const sheet = SpreadsheetApp
     .getActiveSpreadsheet()
@@ -550,21 +578,30 @@ function getSheetData_(sheetName, includePrivate) {
 }
 
 /*************************************************
- * お知らせ・イベント・スケジュールの保存
+ * お知らせ・イベント・スケジュールの保存（添付ファイルの追加・削除を含む）
  * type: notice / event / schedule
  *************************************************/
-function saveItem(token, type, data, userAgent) {
-
-  requireAdmin_(token);
-
-  const cfg = getTypeConfig_(type);
-  return saveItemWithAttachments_(cfg, data, [], userAgent);
-}
-
 function saveItemWithAttachments(token, type, data, uploads, userAgent) {
   requireAdmin_(token);
   const cfg = getTypeConfig_(type);
-  return saveItemWithAttachments_(cfg, data, uploads, userAgent);
+  return withScriptLock_(function() {
+    return saveItemWithAttachments_(cfg, data, uploads, userAgent);
+  });
+}
+
+/*************************************************
+ * 他の人が先に更新・削除していないかを確認する
+ * baseUpdatedAt: 画面で投稿を開いたときの更新日時。いまの更新日時と違えば、他の人が先に保存している。
+ * 古い画面などで基準が送られてこないときは、更新の確認だけを省く。
+ *************************************************/
+function assertItemUnchanged_(currentItem, baseUpdatedAt) {
+  if (!currentItem) {
+    throw new Error('他の人がこの投稿を削除しました。');
+  }
+  if (baseUpdatedAt !== undefined && baseUpdatedAt !== null &&
+      String(baseUpdatedAt) !== String(currentItem['更新日時'] || '')) {
+    throw new Error('他の人が先にこの投稿を更新しました。');
+  }
 }
 
 function saveItemWithAttachments_(cfg, data, uploads, userAgent) {
@@ -575,6 +612,11 @@ function saveItemWithAttachments_(cfg, data, uploads, userAgent) {
       return String(item.ID) === String(itemData.ID);
     })
     : null;
+
+  // 同じ投稿を同時に編集したときの上書きを防ぐ
+  const baseUpdatedAt = itemData['基準更新日時'];
+  delete itemData['基準更新日時'];
+  if (itemData.ID) assertItemUnchanged_(currentItem, baseUpdatedAt);
   if (!Array.isArray(attachmentInput)) {
     attachmentInput = currentItem ? currentItem['添付ファイル'] : [];
   }
@@ -654,15 +696,19 @@ function saveItemWithAttachments_(cfg, data, uploads, userAgent) {
 /*************************************************
  * お知らせ・イベント・スケジュールの削除
  *************************************************/
-function deleteItem(token, type, id, userAgent) {
-
+function deleteItem(token, type, id, userAgent, baseUpdatedAt) {
   requireAdmin_(token);
-
   const cfg = getTypeConfig_(type);
-  const result = deleteData_(cfg.sheet, id);
-  invalidatePublicDataCache_();
-  recordAdminActionAccessLog_(cfg.label + '削除完了', userAgent);
-  return result;
+  return withScriptLock_(function() {
+    const currentItem = getSheetData_(cfg.sheet, true).find(function(item) {
+      return String(item.ID) === String(id);
+    });
+    assertItemUnchanged_(currentItem, baseUpdatedAt);
+    const result = deleteData_(cfg.sheet, id);
+    invalidatePublicDataCache_();
+    recordAdminActionAccessLog_(cfg.label + '削除完了', userAgent);
+    return result;
+  });
 }
 
 /*************************************************
@@ -674,6 +720,12 @@ function saveDisplayOrder(token, type, orderedIds, userAgent) {
   requireAdmin_(token);
   const cfg = getTypeConfig_(type);
   if (!Array.isArray(orderedIds)) throw new Error('表示順データが正しくありません。');
+  return withScriptLock_(function() {
+    return saveDisplayOrder_(cfg, orderedIds, userAgent);
+  });
+}
+
+function saveDisplayOrder_(cfg, orderedIds, userAgent) {
 
   const headers = ensureTimestampColumns_(cfg.sheet, CONTENT_SHEET_HEADERS[cfg.sheet]);
   const idColumn = headers.indexOf('ID') + 1;
